@@ -35,12 +35,14 @@ TURN_COSTS = {
 
 # ターン分類の角度閾値（度）
 # 直進からの角度で分類
-# 2024/03/02: 閾値を70度まで上げて、道路の自然なカーブを「直進」扱いに
+# 直角（90°）の交差点が「通常の右左折」に入るように 60-120° を通常とする。
+# 道路の自然なカーブは角度では除外せず、交差点以外のノードを数えないことで除外する
+# （RouteCalculator._turn_type を参照）
 TURN_THRESHOLDS = {
-    'straight': 70,        # 0-70° は直進とみなす（道路のカーブは無視）
-    'slight': 100,         # 70-100° は緩やかな曲がり
-    'normal': 135,         # 100-135° は通常の曲がり
-    'sharp': 180,          # 135-180° は急カーブ/Uターン
+    'straight': 50,        # 0-50° は直進とみなす
+    'slight': 60,          # 50-60° は緩やかな曲がり
+    'normal': 120,         # 60-120° は通常の曲がり
+    'sharp': 180,          # 120-180° は急カーブ/Uターン
 }
 
 
@@ -200,7 +202,7 @@ def classify_turn_with_direction(
     elif turn_angle <= TURN_THRESHOLDS['normal']:
         return 'right' if is_right_turn else 'left'
     else:
-        # 135°以上は急カーブまたはUターン
+        # 120°超は急カーブまたはUターン
         if turn_angle >= 160:
             return 'uturn'
         return 'sharp_right' if is_right_turn else 'sharp_left'
@@ -222,7 +224,7 @@ def get_turn_cost(turn_type: str) -> float:
 
     非エンジニア向け解説:
         「右折する」と決めた場合、どれくらいのペナルティを与えるか
-        右折 = 50m余分に走るのと同じ「コスト」があるとみなす
+        右折 = 75m余分に走るのと同じ「コスト」があるとみなす
     """
     return TURN_COSTS.get(turn_type, 0)
 

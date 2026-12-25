@@ -352,8 +352,8 @@ classDiagram
 
     class WeightCalculator {
         <<static>>
-        +get_factors(safety) tuple
-        +calculate_weight(length, is_safe, safety) float
+        +get_difficulty(highway, is_safe, access) float
+        +calculate_weight(length, is_safe, safety, highway, access) float
     }
 
     class GraphCache {
@@ -376,42 +376,12 @@ classDiagram
 
 #### WeightCalculator のアルゴリズム
 
-```python
-class WeightCalculator:
-    @staticmethod
-    def get_factors(safety: int) -> tuple[float, float]:
-        """安全度から重み係数を計算"""
-        safety = max(1, min(5, safety))  # 1-5にクリップ
-
-        # 安全道: 0.92 (safety=1) → 0.60 (safety=5)
-        safe_factor = max(0.6, 1.0 - (safety * 0.08))
-
-        # 通常道: 1.2 (safety=1) → 2.0 (safety=5)
-        normal_factor = 1.0 + (safety * 0.2)
-
-        return safe_factor, normal_factor
-
-    @staticmethod
-    def calculate_weight(length: float, is_safe: bool, safety: int) -> float:
-        """エッジの重みを計算"""
-        safe_factor, normal_factor = WeightCalculator.get_factors(safety)
-        return length * (safe_factor if is_safe else normal_factor)
-```
-
-**重み付けの例**:
-
-| Safety | 安全道100m | 通常道100m | 比率 |
-|--------|-----------|-----------|------|
-| 1 | 92m | 120m | 1.3:1 |
-| 2 | 84m | 140m | 1.7:1 |
-| 3 | 76m | 160m | 2.1:1 |
-| 4 | 68m | 180m | 2.6:1 |
-| 5 | 60m | 200m | 3.3:1 |
+道路の種類と `is_safe` から「走りにくさ」を決め、安全度（1-5）でその効き具合を変えます。値と計算式は [API reference.md の付録B](API%20reference.md)にまとめています。
 
 **設計意図**:
-- safety=1: ほぼ最短距離（安全道を少し優遇）
-- safety=5: 安全道を強く優先（最大3.3倍の迂回許容）
-- 業界標準（GraphHopper等）を参考に現実的な比率
+- safety=1: ほぼ最短距離
+- safety=5: 自転車道と住宅街の道を強く優先し、幹線道路を避ける
+- `is_safe` の約9割は幹線・準幹線道路なので、同じ種類の道路の中での優遇にだけ使う
 
 ---
 
@@ -653,21 +623,23 @@ async def lifespan(app: FastAPI):
 
 ```python
 class GraphCache:
-    PRECOMPUTED_LEVELS = [1, 3, 5]
+    PRECOMPUTED_LEVELS = [1, 2, 3, 4, 5]
 
     def precompute_all_costs(self):
-        """よく使われるsafety値の重みを事前計算"""
+        """全てのsafety値の重みを事前計算"""
         for safety in self.PRECOMPUTED_LEVELS:
             for u, v, k, data in self.graph.edges(keys=True, data=True):
                 weight = WeightCalculator.calculate_weight(
                     data['length'],
                     data.get('is_safe', False),
-                    safety
+                    safety,
+                    data.get('highway'),
+                    data.get('access'),
                 )
                 self.graph[u][v][k][f'cost_{safety}'] = weight
 ```
 
-**効果**: safety=1,3,5のリクエストで計算不要、O(1)でアクセス
+**効果**: リクエスト時の計算が不要になり、O(1)でアクセス
 
 ### 3. 非同期処理
 

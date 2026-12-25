@@ -112,8 +112,12 @@ print(f"Edges: {len(graph.edges):,}")  # 約175,000
 
 #### is_safe判定基準
 
-| 条件 | is_safe |
-|------|---------|
+[JARTIC の交通規制データ](https://www.jartic.or.jp/service/opendata/)の81番と82番の区間を、OSM の道路に照合して付けた印です。該当する道が True、それ以外は False です。
+
+- 約9割が幹線・準幹線道路です。住宅街の道や自転車道は、ほとんどが False です。
+- 道路の種類は表しません。走りやすさは `highway` と組み合わせて判定します（付録B）。
+
+------|---------|
 | cycleway（自転車道） | True |
 | path（小道・遊歩道） | True |
 | residential（住宅街道路） | True |
@@ -380,20 +384,41 @@ async def lifespan(app: FastAPI):
 ## 付録B: 重み計算式
 
 ```
-safe_factor = 1.0 - (safety × 0.16)    # 0.84 ~ 0.20
-normal_factor = 1.0 + (safety × 1.0)   # 2.0 ~ 6.0
-
-if is_safe:
-    cost = length × safe_factor
-else:
-    cost = length × normal_factor
+係数 = 1 + (走りにくさ - 1) × 安全度の効き具合
+cost = length × 係数 + 交差点のコスト
 ```
 
-| safety | safe_factor | normal_factor | 100m安全道 | 100m通常道 |
-|--------|-------------|---------------|-----------|-----------|
-| 1 | 0.84 | 2.0 | 84m | 200m |
-| 3 | 0.52 | 4.0 | 52m | 400m |
-| 5 | 0.20 | 6.0 | 20m | 600m |
+走りにくさは、道路の種類（`highway`）と `is_safe` で決まります。値は `WeightCalculator.ROAD_DIFFICULTY` にあります。
+
+| 道路の種類 | is_safe=True | is_safe=False |
+|--------|-------------|---------------|
+| cycleway | 0.85 | 0.85 |
+| residential, living_street, unclassified, pedestrian | 1.0 | 1.0 |
+| service | 1.3 | 1.3 |
+| path, track | 1.4 | 1.4 |
+| tertiary | 1.1 | 1.4 |
+| secondary | 1.3 | 1.8 |
+| primary, trunk | 1.4 | 2.2 |
+
+`access` が `no` か `private` の道は 5.0 です。
+
+| safety | 1 | 2 | 3 | 4 | 5 |
+|--------|---|---|---|---|---|
+| 安全度の効き具合 | 0.25 | 0.6 | 1.0 | 1.25 | 1.5 |
+
+交差点のコスト（メートル相当）は、右左折のコスト（`TURN_COSTS`）に次を足したものです。
+
+| 条件 | コスト | 安全度で増減 |
+|------|------|------|
+| 信号のある交差点 | 15（右折はさらに15） | しない |
+| 細い道どうしの、信号の無い交差点 | 15 | する |
+| 細い道から、信号の無い tertiary を横断 | 140 | する |
+| 細い道から、信号の無い secondary 以上を横断 | 200 | する |
+| 信号の無い secondary 以上の交差点で右折 | 100 | する |
+
+これらは研究の大小関係に合わせた仮の値で、京都の事故データで調整したものではありません。
+
+`safety_score`（0-10）は、道の種類ごとの走りやすさを距離で平均した目安です。事故の起きにくさを示す値ではありません。
 
 ---
 

@@ -301,26 +301,27 @@ async def test_route(
 @debug_router.get("/debug/weight-factors", tags=["debug"])
 async def get_weight_factors():
     """
-    安全度ごとの重み係数を表示
+    安全度と道路の種類ごとの重み係数を表示
 
     設計確認用:
-    - safe_factor: 安全道の係数（1未満で優遇）
-    - normal_factor: 通常道の係数（1以上でペナルティ）
+    - with_bike_space: 自転車用の空間がある道（is_safe=True）の係数
+    - without_bike_space: それ以外の道の係数
     """
     from app.services.route_calculator import WeightCalculator
 
-    factors = {}
-    for safety in range(1, 6):
-        safe_factor, normal_factor = WeightCalculator.get_factors(safety)
-        factors[f"safety_{safety}"] = {
-            "safe_factor": round(safe_factor, 3),
-            "normal_factor": round(normal_factor, 3),
-            "safe_100m_cost": round(100 * safe_factor, 1),
-            "normal_100m_cost": round(100 * normal_factor, 1)
+    factors = {
+        f"safety_{safety}": {
+            highway: {
+                "with_bike_space": round(WeightCalculator.get_factor(safe, safety), 3),
+                "without_bike_space": round(WeightCalculator.get_factor(normal, safety), 3),
+            }
+            for highway, (safe, normal) in WeightCalculator.ROAD_DIFFICULTY.items()
         }
+        for safety in range(1, 6)
+    }
 
     return {
-        "description": "100mの道路に対するコスト（重み）",
+        "description": "道路の長さに掛ける係数（小さいほど優先）",
         "factors": factors
     }
 

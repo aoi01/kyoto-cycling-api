@@ -3,8 +3,10 @@ tests/test_route_calculator.py
 
 RouteCalculatorのユニットテスト
 """
+import random
+
+import networkx as nx
 import pytest
-import math
 
 from app.services.route_calculator import (
     RouteCalculator,
@@ -46,59 +48,162 @@ class TestHaversineDistance:
 
 
 class TestWeightCalculator:
-    """重み計算のテスト（強化版係数）"""
+    """重み計算のテスト"""
 
-    def test_safety_1_factors(self):
-        """safety=1の係数（強化版）"""
-        safe_factor, normal_factor = WeightCalculator.get_factors(1)
-        # safe_factor = 1.0 - 1*0.08 = 0.92
-        assert abs(safe_factor - 0.92) < 0.001
-        # normal_factor = 1.0 + 1*0.5 = 1.5
-        assert abs(normal_factor - 1.5) < 0.001
+    def test_marked_arterial_is_not_preferred_over_residential(self):
+        """自転車用の空間があっても、幹線道路が住宅街の道より優先されない"""
+        for safety in range(1, 6):
+            arterial = WeightCalculator.calculate_weight(100, True, safety, highway='trunk')
+            residential = WeightCalculator.calculate_weight(100, False, safety, highway='residential')
+            assert arterial > residential
 
-    def test_safety_5_factors(self):
-        """safety=5の係数（強化版）"""
-        safe_factor, normal_factor = WeightCalculator.get_factors(5)
-        # safe_factor = 1.0 - 5*0.08 = 0.60
-        assert abs(safe_factor - 0.60) < 0.001
-        # normal_factor = 1.0 + 5*0.5 = 3.5
-        assert abs(normal_factor - 3.5) < 0.001
+    def test_bike_space_helps_within_same_road_type(self):
+        """同じ種類の道路なら、自転車用の空間がある方が優先される"""
+        for highway in ('trunk', 'primary', 'secondary', 'tertiary'):
+            assert (
+                WeightCalculator.get_difficulty(highway, is_safe=True)
+                < WeightCalculator.get_difficulty(highway, is_safe=False)
+            )
 
-    def test_safety_10_factors(self):
-        """safety=10の係数（強化版）"""
-        safe_factor, normal_factor = WeightCalculator.get_factors(10)
-        # safe_factor = max(0.2, 1.0 - 10*0.08) = 0.20
-        assert abs(safe_factor - 0.20) < 0.001
-        # normal_factor = 1.0 + 10*0.5 = 6.0
-        assert abs(normal_factor - 6.0) < 0.001
+    def test_cycleway_is_easiest(self):
+        """自転車道は is_safe の有無に関係なく最も優先される"""
+        cycleway = WeightCalculator.get_difficulty('cycleway', is_safe=False)
+        for highway in WeightCalculator.ROAD_DIFFICULTY:
+            assert cycleway <= WeightCalculator.get_difficulty(highway, is_safe=True)
 
-    def test_calculate_weight_safe_road(self):
-        """安全道の重み計算（道路種別なし）"""
-        weight = WeightCalculator.calculate_weight(100, is_safe=True, safety=5)
-        # 100 * 0.60 = 60（道路種別ペナルティなし）
-        assert abs(weight - 60) < 0.1
+    def test_higher_safety_avoids_arterial_more(self):
+        """安全度を上げるほど、幹線道路の重みが増える"""
+        weights = [
+            WeightCalculator.calculate_weight(100, False, safety, highway='primary')
+            for safety in range(1, 6)
+        ]
+        assert weights == sorted(set(weights))
 
-    def test_calculate_weight_normal_road(self):
-        """通常道の重み計算（道路種別なし）"""
-        weight = WeightCalculator.calculate_weight(100, is_safe=False, safety=5)
-        # 100 * 3.5 = 350（道路種別ペナルティなし）
-        assert abs(weight - 350) < 0.1
+    def test_safety_is_clamped(self):
+        """範囲外の安全度は1-5に丸める"""
+        assert WeightCalculator.get_strength(0) == WeightCalculator.get_strength(1)
+        assert WeightCalculator.get_strength(10) == WeightCalculator.get_strength(5)
 
-    def test_highway_penalty_residential(self):
-        """住宅街道路のペナルティ"""
-        penalty = WeightCalculator.get_highway_penalty('residential')
-        assert abs(penalty - 1.15) < 0.001
+    def test_highway_tag_variants(self):
+        """接続路は本線と同じ、リストは最も走りにくい種類として扱う"""
+        primary = WeightCalculator.get_difficulty('primary', is_safe=False)
+        assert WeightCalculator.get_difficulty('primary_link', is_safe=False) == primary
+        assert WeightCalculator.get_difficulty(['residential', 'primary'], is_safe=False) == primary
 
-    def test_highway_penalty_cycleway(self):
-        """自転車専用道の優遇"""
-        penalty = WeightCalculator.get_highway_penalty('cycleway')
-        assert abs(penalty - 0.6) < 0.001
+    def test_missing_highway_uses_default(self):
+        """種類の情報が無い道は既定値"""
+        assert (
+            WeightCalculator.get_difficulty(None, is_safe=False)
+            == WeightCalculator.DEFAULT_DIFFICULTY[1]
+        )
 
-    def test_calculate_weight_with_highway(self):
-        """道路種別を考慮した重み計算"""
-        # residential: 100 * 0.60 * 1.15 = 69
-        weight = WeightCalculator.calculate_weight(100, is_safe=True, safety=5, highway='residential')
-        assert abs(weight - 69) < 0.1
+    def test_restricted_road(self):
+        """通行に許可が必要な道は避ける"""
+        assert (
+            WeightCalculator.get_difficulty('residential', is_safe=False, access='private')
+            == WeightCalculator.RESTRICTED_DIFFICULTY
+        )
+
+    def test_comfort_score_range(self):
+        """走りやすさは自転車道が10、自転車用の空間が無い幹線道路が0"""
+        assert WeightCalculator.get_comfort_score(0.85) == 10
+        assert WeightCalculator.get_comfort_score(2.2) == 0
+        assert WeightCalculator.get_comfort_score(5.0) == 0
+
+
+def _add_road(graph, *nodes, **tags):
+    """nodes を順につなぐ双方向の道を、座標から長さを計算して追加"""
+    for u, v in zip(nodes, nodes[1:]):
+        a, b = graph.nodes[u], graph.nodes[v]
+        length = haversine_distance(a['x'], a['y'], b['x'], b['y'])
+        graph.add_edge(u, v, length=length, **tags)
+        graph.add_edge(v, u, length=length, **tags)
+
+
+@pytest.fixture
+def crossing_graph():
+    """
+    交差点 0 を中心とする十字路（東西が幹線道路、南北が細い道）
+
+            2
+        3 - 0 - 1
+            4
+    """
+    graph = nx.MultiDiGraph()
+    for node, x, y in [(0, 0, 0), (1, 1, 0), (2, 0, 1), (3, -1, 0), (4, 0, -1)]:
+        graph.add_node(node, x=135.75 + x * 0.001, y=35.0 + y * 0.001)
+    _add_road(graph, 3, 0, 1, highway='primary', is_safe=False)
+    _add_road(graph, 4, 0, 2, highway='residential', is_safe=False)
+    return graph
+
+
+class TestIntersectionCost:
+    """交差点のコストのテスト"""
+
+    def cost(self, graph, *path, strength=1.0):
+        return RouteCalculator(graph)._intersection_cost(*path, strength)
+
+    def test_unsignaled_crossing_costs_more_than_signaled(self, crossing_graph):
+        """細い道から幹線道路を横断するとき、信号がある方が安い"""
+        unsignaled = self.cost(crossing_graph, 4, 0, 2)
+        crossing_graph.nodes[0]['highway'] = 'traffic_signals'
+        assert self.cost(crossing_graph, 4, 0, 2) < unsignaled
+
+    def test_going_along_arterial_is_not_a_crossing(self, crossing_graph):
+        """幹線道路を直進するときは、横断のコストがかからない"""
+        assert self.cost(crossing_graph, 3, 0, 1) == 0
+
+    def test_right_turn_costs_more_than_left(self, crossing_graph):
+        """信号の有無にかかわらず、右折は左折より高い"""
+        assert self.cost(crossing_graph, 3, 0, 4) > self.cost(crossing_graph, 3, 0, 2)
+        crossing_graph.nodes[0]['highway'] = 'traffic_signals'
+        assert self.cost(crossing_graph, 3, 0, 4) > self.cost(crossing_graph, 3, 0, 2)
+
+    def test_bend_is_not_a_turn(self, crossing_graph):
+        """交差点でないノードの曲がりは、道路のカーブとして数えない"""
+        crossing_graph.remove_nodes_from([1, 4])  # 3 - 0 - 2 の一本道にする
+        assert self.cost(crossing_graph, 3, 0, 2) == 0
+
+
+class TestOptimalRoute:
+    """探索結果の最適性のテスト"""
+
+    def test_astar_matches_dijkstra(self):
+        """自転車道の割引があっても、見積もり無しの探索と同じコストになる"""
+        rng = random.Random(0)
+        graph = nx.MultiDiGraph()
+        size = 7
+        for i in range(size * size):
+            graph.add_node(i, x=135.75 + (i % size) * 0.001, y=35.0 + (i // size) * 0.001)
+        kinds = ['cycleway', 'residential', 'tertiary', 'primary']
+        for i in range(size * size):
+            if i % size < size - 1:
+                _add_road(graph, i, i + 1, highway=rng.choice(kinds), is_safe=rng.random() < 0.5)
+            if i + size < size * size:
+                _add_road(graph, i, i + size, highway=rng.choice(kinds), is_safe=rng.random() < 0.5)
+        calc = RouteCalculator(graph)
+
+        # (前のノード, 今のノード) を状態にしたグラフで、最短コストを別に求める
+        weight = calc._get_weight(5)
+        strength = WeightCalculator.get_strength(5)
+        states = nx.DiGraph()
+        for u, v, data in graph.edges(data=True):
+            if u == 0:
+                states.add_edge('start', (u, v), cost=data[weight])
+            if v == size * size - 1:
+                states.add_edge((u, v), 'goal', cost=0)
+            for nxt in graph.successors(v):
+                if nxt != u:
+                    cost = calc._intersection_cost(u, v, nxt, strength) + graph[v][nxt][0][weight]
+                    states.add_edge((u, v), (v, nxt), cost=cost)
+        expected = nx.dijkstra_path_length(states, 'start', 'goal', weight='cost')
+
+        path = calc._find_path_astar_with_turns(graph, 0, size * size - 1, safety=5)
+        actual = sum(graph[u][v][0][weight] for u, v in zip(path, path[1:]))
+        actual += sum(
+            calc._intersection_cost(*nodes, strength) for nodes in zip(path, path[1:], path[2:])
+        )
+        assert actual == pytest.approx(expected)
 
 
 class TestRouteCalculatorInit:
@@ -112,7 +217,7 @@ class TestRouteCalculatorInit:
 
     def test_precomputed_levels(self, route_calculator):
         """事前計算レベルの確認"""
-        assert RouteCalculator.PRECOMPUTED_LEVELS == [1, 3, 5, 7, 10]
+        assert RouteCalculator.PRECOMPUTED_LEVELS == [1, 2, 3, 4, 5]
 
 
 class TestRouteCalculatorNearestNode:

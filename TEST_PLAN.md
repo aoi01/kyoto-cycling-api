@@ -155,10 +155,11 @@ tests/
 
 | # | テストケース | 入力 | 期待結果 |
 |---|-------------|-----|---------|
-| 4.3.1 | safety=1 | 100m, is_safe=True | ~97.0 |
-| 4.3.2 | safety=1 | 100m, is_safe=False | ~120.0 |
-| 4.3.3 | safety=10 | 100m, is_safe=True | ~70.0 |
-| 4.3.4 | safety=10 | 100m, is_safe=False | ~300.0 |
+| 4.3.1 | safety=1 | 100m, primary, is_safe=True | 110.0 |
+| 4.3.2 | safety=1 | 100m, primary, is_safe=False | 130.0 |
+| 4.3.3 | safety=5 | 100m, primary, is_safe=True | 160.0 |
+| 4.3.4 | safety=5 | 100m, primary, is_safe=False | 280.0 |
+| 4.3.5 | safety=5 | 100m, residential, is_safe=False | 100.0 |
 
 #### 4.4 駐輪場検索
 

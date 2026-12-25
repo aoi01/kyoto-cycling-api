@@ -140,7 +140,7 @@ def is_in_kyoto(lon: float, lat: float) -> bool:
 
 - `safety=1`: 最短距離重視
 - `safety=3`: バランス
-- `safety=5`: 安全最優先（安全道を大幅に優遇）
+- `safety=5`: 走りやすさ最優先（幹線道路を避け、自転車道や住宅街の道を優遇）
 
 ## 現在位置チェック
 

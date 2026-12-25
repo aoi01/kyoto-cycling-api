@@ -41,13 +41,10 @@ class TestDebugEndpoints:
         assert "factors" in data
         assert "description" in data
 
-        # safety_1 から safety_10 まで存在することを確認
-        for i in range(1, 11):
-            key = f"safety_{i}"
-            assert key in data["factors"]
-            factor = data["factors"][key]
-            assert "safe_factor" in factor
-            assert "normal_factor" in factor
+        # safety_1 から safety_5 まで、道路の種類ごとの係数が存在することを確認
+        for i in range(1, 6):
+            factor = data["factors"][f"safety_{i}"]["primary"]
+            assert factor["with_bike_space"] < factor["without_bike_space"]
 
     async def test_test_route(self, async_client):
         """GET /debug/test-route がルートを計算する"""

@@ -4,8 +4,8 @@ app/services/route_calculator.py
 ルート計算サービス
 
 A*アルゴリズムとサブグラフ化による最適化されたルート探索を提供。
-安全道（is_safe属性）を考慮した重み付けルーティング。
-ターンコスト（右折ペナルティなど）も考慮。
+道路の種類と自転車用の空間（is_safe属性）を考慮した重み付けルーティング。
+右左折、信号、信号の無い交差点のコストも考慮。
 
 公式ドキュメント:
 - NetworkX A*: https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.shortest_paths.astar.astar_path.html
@@ -42,9 +42,9 @@ class RouteResult:
         coordinates: 座標リスト [[経度, 緯度], ...]
         distance: 総距離（メートル）
         duration: 所要時間（秒）
-        safety_score: 安全スコア（0-10）
-        safe_distance: 安全道の距離（メートル）
-        normal_distance: 通常道の距離（メートル）
+        safety_score: 走りやすさのスコア（0-10）。道の種類から決めた目安で、事故の少なさではない
+        safe_distance: 自転車用の空間がある道（is_safe）の距離（メートル）
+        normal_distance: それ以外の道の距離（メートル）
         turn_count: ターン回数（直進以外の曲がり回数）
         right_turn_count: 右折回数
         left_turn_count: 左折回数
@@ -69,59 +69,150 @@ class WeightCalculator:
     """
     エッジ重み計算クラス
 
-    安全度パラメータ（1-5）に基づいて、エッジの重みを計算。
-    is_safe=True の道のみを考慮し、現実的な迂回率を実現。
+    道路の種類と、自転車用の空間の有無（is_safe）から「走りにくさ」を決め、
+    安全度（1-5）でその効き具合を変える。
 
-    設計方針:
-    - 業界標準（GraphHopper, OSRM, OpenRouteService）を参考
-    - 実際のサイクリストの行動（10-63%の迂回許容）に基づく
-    - is_safeのみで判断（道路種別タグは無視）
+        係数 = 1 + (走りにくさ - 1) × 安全度の効き具合
+        重み = 長さ × 係数
 
-    係数（改善版）:
-        safe_factor = 1.0 - (safety * 0.08)   # safety=5で0.6（40%速く通れる）
-        normal_factor = 1.0 + (safety * 0.2)  # safety=5で2.0（2倍遅く通れる）
+    is_safe は、JARTIC の交通規制データで自転車用の空間があるとされた道。
+    約9割が幹線・準幹線道路なので、is_safe だけで優遇すると、安全度を上げるほど
+    幹線道路に誘導してしまう。そのため is_safe は「同じ種類の道路の中で走りやすい」
+    という意味で使い、幹線道路が住宅街の道より優先されることはない。
 
-    重み比率:
-        safety=1: 1.3:1（約30%迂回）
-        safety=3: 2.1:1（約110%迂回）- Google Maps風のバランス
-        safety=5: 3.3:1（約230%迂回）
+    走りにくさの値は、次の研究が示す大小関係に合わせた仮の値で、
+    京都の事故データで調整したものではない。
+    - 住宅街の道は幹線道路より負傷のリスクが低い:
+      https://pmc.ncbi.nlm.nih.gov/articles/PMC6004034
+      https://pmc.ncbi.nlm.nih.gov/articles/PMC3519333
+    - 交通量の多い道は避けられ、自転車道は好まれる:
+      https://ppms.trec.pdx.edu/media/1307553839HIVYEAW.pdf
     """
 
+    # 道路の種類（OSM の highway）ごとの走りにくさ: (is_safe=True, is_safe=False)
+    # 参照: https://wiki.openstreetmap.org/wiki/Key:highway
+    ROAD_DIFFICULTY = {
+        'cycleway': (0.85, 0.85),
+        'residential': (1.0, 1.0),
+        'living_street': (1.0, 1.0),
+        'unclassified': (1.0, 1.0),
+        'pedestrian': (1.0, 1.0),
+        'service': (1.3, 1.3),
+        'path': (1.4, 1.4),
+        'track': (1.4, 1.4),
+        'tertiary': (1.1, 1.4),
+        'secondary': (1.3, 1.8),
+        'primary': (1.4, 2.2),
+        'trunk': (1.4, 2.2),
+    }
+    # 上の表に無い種類（busway など）と、種類の情報が無い道
+    DEFAULT_DIFFICULTY = (1.0, 1.6)
+    # access=no / private の道（OSM では通行に許可が必要）
+    RESTRICTED_DIFFICULTY = 5.0
+
+    # 安全度ごとの、走りにくさの効き具合（1.0 で表の値そのまま）
+    SAFETY_STRENGTH = {1: 0.25, 2: 0.6, 3: 1.0, 4: 1.25, 5: 1.5}
+
     @staticmethod
-    def get_factors(safety: int) -> tuple[float, float]:
-        """
-        安全度に応じた係数を計算
-
-        Args:
-            safety: 安全度（1-5）
-
-        Returns:
-            (safe_factor, normal_factor): 安全道係数、通常道係数
-        """
-        # 範囲外の値を1-5にクリップ（防御的プログラミング）
-        safety = max(1, min(5, safety))
-
-        # 安全道: safety=5で0.6（40%速く通れる扱い）
-        safe_factor = max(0.6, 1.0 - (safety * 0.08))
-        # 通常道: safety=5で2.0（2倍遅く通れる扱い）
-        normal_factor = 1.0 + (safety * 0.2)
-        return safe_factor, normal_factor
+    def clamp_safety(safety: int) -> int:
+        """範囲外の値を1-5にクリップ"""
+        return max(1, min(5, safety))
 
     @staticmethod
-    def calculate_weight(length: float, is_safe: bool, safety: int) -> float:
-        """
-        エッジの重みを計算（is_safeのみ考慮）
+    def get_strength(safety: int) -> float:
+        """安全度に応じた、走りにくさの効き具合"""
+        return WeightCalculator.SAFETY_STRENGTH[WeightCalculator.clamp_safety(safety)]
 
-        Args:
-            length: エッジの長さ（メートル）
-            is_safe: 安全道かどうか
-            safety: 安全度（1-5）
-
-        Returns:
-            重み（コスト）
+    @staticmethod
+    def get_difficulty(
+        highway: Union[str, list, None], is_safe: bool, access: Union[str, list, None] = None
+    ) -> float:
         """
-        safe_factor, normal_factor = WeightCalculator.get_factors(safety)
-        return length * (safe_factor if is_safe else normal_factor)
+        道路の走りにくさ（1.0 が住宅街の道、大きいほど走りにくい）
+
+        OSMnx は複数の道をまとめたエッジでタグをリストにするため、
+        リストの場合は最も走りにくい種類を採用する。
+        """
+        if any(value in ('no', 'private') for value in _as_list(access)):
+            return WeightCalculator.RESTRICTED_DIFFICULTY
+
+        column = 0 if is_safe else 1
+        table = WeightCalculator.ROAD_DIFFICULTY
+        default = WeightCalculator.DEFAULT_DIFFICULTY
+        return max(
+            (table.get(_base_highway(h), default)[column] for h in _as_list(highway)),
+            default=default[column],
+        )
+
+    @staticmethod
+    def get_factor(difficulty: float, safety: int) -> float:
+        """走りにくさと安全度から、長さに掛ける係数を計算"""
+        return 1.0 + (difficulty - 1.0) * WeightCalculator.get_strength(safety)
+
+    @staticmethod
+    def get_min_factor(safety: int) -> float:
+        """最も走りやすい道の係数。A*の見積もりが実際のコストを超えないように使う"""
+        easiest = min(
+            min(pair)
+            for pair in (*WeightCalculator.ROAD_DIFFICULTY.values(),
+                         WeightCalculator.DEFAULT_DIFFICULTY)
+        )
+        return min(1.0, WeightCalculator.get_factor(easiest, safety))
+
+    @staticmethod
+    def calculate_weight(
+        length: float,
+        is_safe: bool,
+        safety: int,
+        highway: Union[str, list, None] = None,
+        access: Union[str, list, None] = None,
+    ) -> float:
+        """エッジの重み（コスト）を計算"""
+        difficulty = WeightCalculator.get_difficulty(highway, is_safe, access)
+        return length * WeightCalculator.get_factor(difficulty, safety)
+
+    @staticmethod
+    def get_comfort_score(difficulty: float) -> float:
+        """走りにくさを 0-10 の走りやすさに変換（自転車道が10、自転車用の空間が無い幹線道路が0）"""
+        table = WeightCalculator.ROAD_DIFFICULTY
+        easiest, hardest = table['cycleway'][1], table['trunk'][1]
+        return max(0.0, min(10.0, (hardest - difficulty) / (hardest - easiest) * 10))
+
+
+def _as_list(value: Union[str, list, None]) -> list:
+    """OSM のタグの値をリストにそろえる"""
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _base_highway(highway: str) -> str:
+    """primary_link などの接続路を、つながる道路と同じ種類として扱う"""
+    return highway.removesuffix('_link')
+
+
+# =============================================================================
+# 交差点のコスト（メートル相当）
+# =============================================================================
+
+# 信号の待ち時間
+SIGNAL_COST = 15
+# 信号のある交差点での右折。二段階右折で信号をもう一度待つ
+TWO_STAGE_RIGHT_TURN_COST = 15
+# 以下は安全度に応じて増減する
+SMALL_INTERSECTION_COST = 15       # 細い道どうしの、信号の無い交差点（出会い頭）
+UNSIGNALED_CROSSING_COST = {       # 細い道から、信号の無い大きな道を横断する
+    3: 140,                        # tertiary
+    4: 200,                        # secondary 以上
+}
+UNSIGNALED_RIGHT_TURN_COST = 100   # 信号の無い幹線道路の交差点での右折
+
+# 道路の大きさ。表に無い種類は細い道（1）とみなす
+MINOR_ROAD, MEDIUM_ROAD, MAJOR_ROAD = 1, 3, 4
+ROAD_CLASS = {
+    'trunk': MAJOR_ROAD, 'primary': MAJOR_ROAD, 'secondary': MAJOR_ROAD,
+    'tertiary': MEDIUM_ROAD,
+}
 
 
 # =============================================================================
@@ -145,9 +236,12 @@ def haversine_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
     return R * c
 
 
-def create_heuristic(G: nx.MultiDiGraph, target_node: int) -> Callable:
+def create_heuristic(G: nx.MultiDiGraph, target_node: int, scale: float = 1.0) -> Callable:
     """
     A*用ヒューリスティック関数を生成
+
+    見積もりが実際のコストを超えると最短経路が保証されないため、
+    1mあたりの最小コストを scale に渡す。
     
     参照: https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.shortest_paths.astar.astar_path.html
     """
@@ -157,7 +251,7 @@ def create_heuristic(G: nx.MultiDiGraph, target_node: int) -> Callable:
     def heuristic(node: int, target: int) -> float:
         node_x = G.nodes[node]['x']
         node_y = G.nodes[node]['y']
-        return haversine_distance(node_x, node_y, target_x, target_y)
+        return haversine_distance(node_x, node_y, target_x, target_y) * scale
     
     return heuristic
 
@@ -217,7 +311,7 @@ class RouteCalculator:
     最適化:
     1. A*アルゴリズム（Haversineヒューリスティック）
     2. サブグラフ化（バウンディングボックス内のみ探索）
-    3. 事前計算（代表的なsafetyレベル）
+    3. 事前計算（全safetyレベルのエッジの重みと、交差点の情報）
     
     Attributes:
         graph: 道路グラフ
@@ -227,7 +321,7 @@ class RouteCalculator:
         WALK_SPEED: 徒歩速度（m/s）
     """
     
-    PRECOMPUTED_LEVELS = [1, 3, 5]
+    PRECOMPUTED_LEVELS = [1, 2, 3, 4, 5]
     BICYCLE_SPEED = 4.17  # 時速15km
     WALK_SPEED = 1.4      # 時速5km
     
@@ -236,6 +330,7 @@ class RouteCalculator:
         self.graph = graph
         self.parkings = parkings or []
         self._precompute_edge_costs()
+        self._precompute_intersections()
         
         print(f"RouteCalculator initialized:")
         print(f"  - Nodes: {len(graph.nodes):,}")
@@ -243,48 +338,93 @@ class RouteCalculator:
         print(f"  - Parkings: {len(self.parkings)}")
     
     def _precompute_edge_costs(self):
-        """代表的なsafetyレベルの重みを事前計算"""
+        """全エッジの走りにくさと、safetyレベルごとの重みを事前計算"""
         print("Precomputing edge costs...")
-        for safety in self.PRECOMPUTED_LEVELS:
-            attr_name = f'cost_{safety}'
-            safe_factor, normal_factor = WeightCalculator.get_factors(safety)
-
-            for u, v, k, data in self.graph.edges(keys=True, data=True):
-                length = data.get('length', 10)
-                is_safe = data.get('is_safe', False)
-
-                # is_safeのみに基づいてコストを計算
-                cost = length * (safe_factor if is_safe else normal_factor)
-
-                self.graph[u][v][k][attr_name] = cost
+        for _, _, data in self.graph.edges(data=True):
+            length = data.get('length', 10)
+            difficulty = WeightCalculator.get_difficulty(
+                data.get('highway'), data.get('is_safe', False), data.get('access')
+            )
+            data['difficulty'] = difficulty
+            for safety in self.PRECOMPUTED_LEVELS:
+                data[f'cost_{safety}'] = length * WeightCalculator.get_factor(difficulty, safety)
 
         print(f"  -> Precomputed {len(self.PRECOMPUTED_LEVELS)} levels")
-    
-    def _get_weight(self, safety: int) -> Union[str, Callable]:
+
+    def _precompute_intersections(self):
+        """交差点の判定に使う、エッジとノードの情報を事前計算"""
+        # (u, v) -> 道路の大きさ
+        self._edge_class: dict[tuple[int, int], int] = {}
+        # ノード -> そこにつながる最も大きな道路
+        self._node_class: dict[int, int] = {}
+        for u, v, data in self.graph.edges(data=True):
+            road_class = max(
+                (ROAD_CLASS.get(_base_highway(h), MINOR_ROAD)
+                 for h in _as_list(data.get('highway'))),
+                default=MINOR_ROAD,
+            )
+            self._edge_class[u, v] = min(road_class, self._edge_class.get((u, v), road_class))
+            for node in (u, v):
+                self._node_class[node] = max(road_class, self._node_class.get(node, MINOR_ROAD))
+
+        # 3方向以上につながるノードだけを交差点とみなす（それ以外は道路のカーブや行き止まり）
+        self._intersections = {
+            node for node in self.graph
+            if len(set(self.graph.successors(node)) | set(self.graph.predecessors(node))) >= 3
+        }
+        self._signals = {
+            node for node, highway in self.graph.nodes(data='highway')
+            if 'traffic_signals' in _as_list(highway)
+        }
+
+    def _get_weight(self, safety: int) -> str:
+        """safetyに応じた、事前計算済みの重みの属性名を取得"""
+        return f'cost_{WeightCalculator.clamp_safety(safety)}'
+
+    def _turn_type(self, prev_node: int, node: int, next_node: int) -> str:
         """
-        safetyに応じた重みを取得
+        ノードでの曲がり方（交差点でなければ、道路のカーブとみなして直進）
 
-        Args:
-            safety: 安全度（1-5）
-
-        Returns:
-            事前計算済みの場合は属性名、それ以外は重み計算関数
+        来た道を戻る動きは、交差点でなくてもUターンとして扱う。
         """
-        # 事前計算済みのレベル（1, 3, 5）の場合は属性名を返す
-        if safety in self.PRECOMPUTED_LEVELS:
-            return f'cost_{safety}'
+        nodes = self.graph.nodes
+        prev, curr, nxt = nodes[prev_node], nodes[node], nodes[next_node]
+        bearing_in = calculate_bearing(prev['x'], prev['y'], curr['x'], curr['y'])
+        bearing_out = calculate_bearing(curr['x'], curr['y'], nxt['x'], nxt['y'])
+        turn_type = classify_turn_with_direction(
+            calculate_turn_angle(bearing_in, bearing_out), bearing_in, bearing_out
+        )
+        if node not in self._intersections and turn_type != 'uturn':
+            return 'straight'
+        return turn_type
 
-        # それ以外は動的に計算する関数を返す
-        safe_factor, normal_factor = WeightCalculator.get_factors(safety)
+    def _intersection_cost(
+        self, prev_node: int, node: int, next_node: int, strength: float
+    ) -> float:
+        """
+        ノードを通過するコスト（メートル相当）
 
-        def weight_func(u: int, v: int, data: dict) -> float:
-            length = data.get('length', 10)
-            is_safe = data.get('is_safe', False)
-            # is_safeのみに基づいて重みを計算
-            return length * (safe_factor if is_safe else normal_factor)
+        曲がるコストに、信号待ちと、信号の無い交差点の危険を足す。
+        strength は安全度に応じた効き具合で、危険のコストだけに掛ける。
+        """
+        turn_type = self._turn_type(prev_node, node, next_node)
+        cost = get_turn_cost(turn_type)
+        is_right_turn = turn_type in ('slight_right', 'right', 'sharp_right')
 
-        return weight_func
-    
+        if node in self._signals:
+            return cost + SIGNAL_COST + (TWO_STAGE_RIGHT_TURN_COST if is_right_turn else 0)
+        if node not in self._intersections:
+            return cost
+
+        node_class = self._node_class[node]
+        if node_class < MEDIUM_ROAD:
+            return cost + SMALL_INTERSECTION_COST * strength
+        if turn_type == 'straight' and self._edge_class[prev_node, node] < MEDIUM_ROAD:
+            return cost + UNSIGNALED_CROSSING_COST[node_class] * strength
+        if is_right_turn and node_class >= MAJOR_ROAD:
+            return cost + UNSIGNALED_RIGHT_TURN_COST * strength
+        return cost
+
     def _find_nearest_node(self, lon: float, lat: float, graph: nx.MultiDiGraph = None) -> int:
         """
         座標から最寄りノードを検索（NumPyベクトル化による高速化）
@@ -327,16 +467,18 @@ class RouteCalculator:
         graph: nx.MultiDiGraph,
         orig_node: int,
         dest_node: int,
-        weight: Union[str, Callable],
+        safety: int,
     ) -> list[int]:
-        """A*アルゴリズムでルート探索（従来版、ターンコストなし）"""
-        heuristic = create_heuristic(graph, dest_node)
+        """A*アルゴリズムでルート探索（交差点のコストなし）"""
+        heuristic = create_heuristic(
+            graph, dest_node, scale=WeightCalculator.get_min_factor(safety)
+        )
         return nx.astar_path(
             graph,
             source=orig_node,
             target=dest_node,
             heuristic=heuristic,
-            weight=weight,
+            weight=self._get_weight(safety),
         )
 
     def _find_path_astar_with_turns(
@@ -369,63 +511,17 @@ class RouteCalculator:
         Returns:
             ノードIDのリスト（ルート）
         """
-        # ヒューリスティック関数（目的地方向への優先探索）
-        target_x = graph.nodes[dest_node]['x']
-        target_y = graph.nodes[dest_node]['y']
+        # 見積もりが実際のコストを超えないように、最も走りやすい道の係数を掛ける
+        # 参照: https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.shortest_paths.astar.astar_path.html
+        estimate = create_heuristic(
+            graph, dest_node, scale=WeightCalculator.get_min_factor(safety)
+        )
 
         def heuristic(node: int) -> float:
-            node_x = graph.nodes[node]['x']
-            node_y = graph.nodes[node]['y']
-            return haversine_distance(node_x, node_y, target_x, target_y)
+            return estimate(node, dest_node)
 
-        # 安全度に応じた係数を取得
-        safe_factor, normal_factor = WeightCalculator.get_factors(safety)
-
-        def get_edge_cost(u: int, v: int, data: dict) -> float:
-            """エッジの基本コスト（距離 × 安全度係数）"""
-            length = data.get('length', 10)
-            is_safe = data.get('is_safe', False)
-            return length * (safe_factor if is_safe else normal_factor)
-
-        def calculate_turn_cost_at_node(
-            prev_node: int,
-            current_node: int,
-            next_node: int
-        ) -> float:
-            """
-            ノードでのターンコストを計算
-
-            非エンジニア向け解説:
-                「前の道」から「次の道」に曲がる時のコスト
-                - 直進: 0
-                - 左折: 25m相当
-                - 右折: 50m相当（危険！）
-            """
-            if prev_node is None:
-                return 0.0
-
-            # 各ノードの座標を取得
-            prev_x = graph.nodes[prev_node]['x']
-            prev_y = graph.nodes[prev_node]['y']
-            curr_x = graph.nodes[current_node]['x']
-            curr_y = graph.nodes[current_node]['y']
-            next_x = graph.nodes[next_node]['x']
-            next_y = graph.nodes[next_node]['y']
-
-            # 方位角を計算
-            bearing_in = calculate_bearing(prev_x, prev_y, curr_x, curr_y)
-            bearing_out = calculate_bearing(curr_x, curr_y, next_x, next_y)
-
-            # ターン角度を計算
-            turn_angle = calculate_turn_angle(bearing_in, bearing_out)
-
-            # ターンの種類を分類（右折/左折を区別）
-            turn_type = classify_turn_with_direction(
-                turn_angle, bearing_in, bearing_out
-            )
-
-            # コストを取得
-            return get_turn_cost(turn_type)
+        weight = self._get_weight(safety)
+        strength = WeightCalculator.get_strength(safety)
 
         # 優先度キュー: (推定コスト, 現在コスト, 現在ノード, 前のノード, 経路)
         # heapqは最小値を先頭に保つデータ構造
@@ -464,19 +560,17 @@ class RouteCalculator:
                     continue
 
                 # 最小コストのエッジを選択
-                best_edge_cost = float('inf')
-                for key, data in edge_data_dict.items():
-                    edge_cost = get_edge_cost(current_node, next_node, data)
-                    if edge_cost < best_edge_cost:
-                        best_edge_cost = edge_cost
+                best_edge_cost = min(data[weight] for data in edge_data_dict.values())
 
-                # ターンコストを計算
-                turn_cost = calculate_turn_cost_at_node(
-                    prev_node, current_node, next_node
-                )
+                # 交差点のコストを計算（出発地では不要）
+                intersection_cost = 0.0
+                if prev_node is not None:
+                    intersection_cost = self._intersection_cost(
+                        prev_node, current_node, next_node, strength
+                    )
 
                 # 合計コスト
-                new_cost = current_cost + best_edge_cost + turn_cost
+                new_cost = current_cost + best_edge_cost + intersection_cost
 
                 # 新しい状態
                 next_state_key = (next_node, current_node)
@@ -521,8 +615,7 @@ class RouteCalculator:
             )
         else:
             # 従来のA*（ターンコストなし）
-            weight = self._get_weight(safety)
-            return self._find_path_astar(self.graph, orig_node, dest_node, weight)
+            return self._find_path_astar(self.graph, orig_node, dest_node, safety)
 
     def _find_walk_route(
         self,
@@ -559,7 +652,7 @@ class RouteCalculator:
         except nx.NetworkXNoPath:
             raise ValueError(f"No path found between origin and destination")
     
-    def _calculate_route_info(self, route: list[int]) -> RouteResult:
+    def _calculate_route_info(self, route: list[int], safety: int = 3) -> RouteResult:
         """
         ルートの詳細情報を計算
 
@@ -567,12 +660,15 @@ class RouteCalculator:
             ルートが決まった後、以下の情報を計算する：
             - 総距離
             - 安全な道の距離
+            - 走りやすさのスコア（道の種類ごとの走りやすさを距離で平均）
             - 曲がった回数（右折・左折それぞれ）
         """
+        weight = self._get_weight(safety)
         coordinates = []
         total_distance = 0.0
         safe_distance = 0.0
         normal_distance = 0.0
+        score_distance = 0.0  # 走りやすさ × 距離
 
         # ターン統計
         turn_count = 0
@@ -594,40 +690,21 @@ class RouteCalculator:
         for u, v in zip(route[:-1], route[1:]):
             edge_data = self.graph.get_edge_data(u, v)
             if edge_data:
-                min_length = float('inf')
-                min_is_safe = False
-                for key, data in edge_data.items():
-                    length = data.get('length', 0)
-                    if length < min_length:
-                        min_length = length
-                        min_is_safe = data.get('is_safe', False)
+                # 並行する道がある場合は、探索と同じく最小コストの道を選ぶ
+                data = min(edge_data.values(), key=lambda d: d[weight])
+                length = data.get('length', 0)
 
-                total_distance += min_length
-                if min_is_safe:
-                    safe_distance += min_length
+                total_distance += length
+                score_distance += length * WeightCalculator.get_comfort_score(data['difficulty'])
+                if data.get('is_safe', False):
+                    safe_distance += length
                 else:
-                    normal_distance += min_length
+                    normal_distance += length
 
         # ターン統計を計算（3ノード以上の場合）
         if len(route) >= 3:
             for i in range(1, len(route) - 1):
-                prev_node = route[i - 1]
-                curr_node = route[i]
-                next_node = route[i + 1]
-
-                # 座標を取得
-                prev_x = self.graph.nodes[prev_node]['x']
-                prev_y = self.graph.nodes[prev_node]['y']
-                curr_x = self.graph.nodes[curr_node]['x']
-                curr_y = self.graph.nodes[curr_node]['y']
-                next_x = self.graph.nodes[next_node]['x']
-                next_y = self.graph.nodes[next_node]['y']
-
-                # ターンを計算
-                bearing_in = calculate_bearing(prev_x, prev_y, curr_x, curr_y)
-                bearing_out = calculate_bearing(curr_x, curr_y, next_x, next_y)
-                turn_angle = calculate_turn_angle(bearing_in, bearing_out)
-                turn_type = classify_turn_with_direction(turn_angle, bearing_in, bearing_out)
+                turn_type = self._turn_type(route[i - 1], route[i], route[i + 1])
 
                 # ターン統計を更新
                 if turn_type != 'straight':
@@ -637,7 +714,7 @@ class RouteCalculator:
                     elif 'left' in turn_type:
                         left_turn_count += 1
 
-        safety_score = (safe_distance / total_distance * 10) if total_distance > 0 else 5.0
+        safety_score = (score_distance / total_distance) if total_distance > 0 else 5.0
         duration = total_distance / self.BICYCLE_SPEED
 
         return RouteResult(
@@ -734,7 +811,7 @@ class RouteCalculator:
             「右折を避ける」「曲がる回数を減らす」ことを考慮したルートになる。
         """
         route = self._find_route(origin, destination, safety, use_turn_costs)
-        return self._calculate_route_info(route)
+        return self._calculate_route_info(route, safety)
     
     def calculate_route_with_parking(
         self,
